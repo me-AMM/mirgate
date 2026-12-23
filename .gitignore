@@ -1,0 +1,9 @@
+.env
+*.key
+*.pem
+__pycache__/
+*.pyc
+mirgate-env/
+.venv/
+*.whl
+kernel_meta/
