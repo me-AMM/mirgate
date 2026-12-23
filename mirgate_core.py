@@ -9,6 +9,7 @@ from mindspore import nn, ops, Tensor
 
 # ---------- 1. Design validator ----------
 REQUIRED = {"host", "users", "shares", "service_account"}
+ATTACK_STEPS = {"port scan", "user list", "shared folders", "service accounts"}
 
 def validate(design, real_hosts, real_names):
     """Return a list of problems. An empty list means it can be built."""
@@ -20,6 +21,11 @@ def validate(design, real_hosts, real_names):
             problems.append(f"real person's name: {user['name']}")
     if not any(s.get("files") for s in design.get("shares", [])):
         problems.append("no files to open")
+    bait = design.get("bait", {})
+    if not bait.get("gain"):
+        problems.append("nothing for the attacker to gain")
+    if bait.get("found_by") not in ATTACK_STEPS:
+        problems.append("not on the attacker's path")
     return problems
 
 # ---------- 2. What the attacker's tools would return for one computer ----------
@@ -82,7 +88,7 @@ def handle(event, decoys, protected):
     if event["type"] not in TRIGGERS:
         return "log"        # a scan alone never cuts anyone off
     if event["source"] in protected:
-        return "alert"      # key machines are never cut off
+        return "alert"      # key machines and approved tools: alarm only
     return "cut_off"
 
 # ---------- Tests ----------
@@ -94,18 +100,22 @@ if __name__ == "__main__":
     ms.set_seed(1)
     good = sample("ACC-PC-07", "m.farouk", "Senior accountant", "Tax 2026", "Client tax files",
                   ["vat_q3.txt", "backup.ps1"], "svc_backup")
+    no_bait = ["nothing for the attacker to gain", "not on the attacker's path"]
+    assert validate(good, set(), set()) == no_bait
+    good["bait"] = {"found_by": "shared folders", "gain": "password for svc_backup in backup.ps1"}
     assert validate(good, {"ACC-PC-01"}, {"a.hassan"}) == []
     assert validate(good, {"ACC-PC-07"}, set()) == ["computer name already in use"]
     assert validate(good, set(), {"m.farouk"}) == ["real person's name: m.farouk"]
     assert validate({"host": "X"}, set(), set()) == [
-        "missing: service_account", "missing: shares", "missing: users", "no files to open"]
+        "missing: service_account", "missing: shares", "missing: users", "no files to open"] + no_bait
 
-    decoys, protected = {"ACC-PC-07"}, {"DC-01"}
+    decoys, protected = {"ACC-PC-07"}, {"DC-01", "BACKUP-01"}
     ev = lambda t, s="PC-3", d="ACC-PC-07": {"type": t, "source": s, "target": d}
     assert handle(ev("scan"), decoys, protected) == "log"
     assert handle(ev("login"), decoys, protected) == "cut_off"
     assert handle(ev("file_open"), decoys, protected) == "cut_off"
     assert handle(ev("login", "DC-01"), decoys, protected) == "alert"
+    assert handle(ev("login", "BACKUP-01"), decoys, protected) == "alert"
     assert handle(ev("login", d="ACC-PC-01"), decoys, protected) == "ignore"
 
     template = [sample(f"DECOY-{i}", "admin", "admin account", "share", "files", ["test.txt"], "svc") for i in range(8)]

@@ -19,7 +19,7 @@ Early prototype. `mirgate_core.py` runs the core logic on made-up data. It does 
 
 | Part | What it does |
 |---|---|
-| `validate` | Rejects a design with missing parts, a computer name already in use, or a real person's name |
+| `validate` | Rejects a design with missing parts, a computer name already in use, a real person's name, nothing for an attacker to gain, or a place the attacker won't look |
 | `attacker_view` | Turns a design into the text an attacker's tools would return |
 | `Checker` | A small MindSpore model that scores that text from 0 (real) to 1 (decoy) |
 | `design_loop` | Sends spotted decoys back to be redesigned, for up to five rounds |
