@@ -10,22 +10,32 @@ from mindspore import nn, ops, Tensor
 # ---------- 1. Design validator ----------
 REQUIRED = {"host", "users", "shares", "service_account"}
 ATTACK_STEPS = {"port scan", "user list", "shared folders", "service accounts"}
+WINDOWS_NAME = re.compile(r"(?!\d+$)[a-z0-9]([a-z0-9-]{0,13}[a-z0-9])?", re.I)
 
 def validate(design, real_hosts, real_names):
     """Return a list of problems. An empty list means it can be built."""
     problems = [f"missing: {k}" for k in sorted(REQUIRED - design.keys())]
-    if design.get("host") in real_hosts:
+    host, shares = design.get("host", ""), design.get("shares", [])
+    if not WINDOWS_NAME.fullmatch(host):
+        problems.append("not a legal Windows computer name")
+    if host.lower() in {h.lower() for h in real_hosts}:
         problems.append("computer name already in use")
-    for user in design.get("users", []):
-        if user["name"] in real_names:
-            problems.append(f"real person's name: {user['name']}")
-    if not any(s.get("files") for s in design.get("shares", [])):
+    accounts = [u["name"].lower() for u in design.get("users", [])]
+    accounts.append(design.get("service_account", "").lower())
+    problems += [f"real account name: {n}" for n in accounts
+                 if n in {r.lower() for r in real_names}]
+    folders = [s["name"].lower() for s in shares]
+    if len(set(accounts)) < len(accounts) or len(set(folders)) < len(folders):
+        problems.append("duplicate names")
+    files, bait = [f for s in shares for f in s["files"]], design.get("bait", {})
+    if not files:
         problems.append("no files to open")
-    bait = design.get("bait", {})
     if not bait.get("gain"):
         problems.append("nothing for the attacker to gain")
     if bait.get("found_by") not in ATTACK_STEPS:
         problems.append("not on the attacker's path")
+    if bait.get("file") and bait["file"] not in files:
+        problems.append("bait file is not in any share")
     return problems
 
 # ---------- 2. What the attacker's tools would return for one computer ----------
@@ -69,18 +79,27 @@ def score(checker, design):
     ids = Tensor(np.array([tokens(attacker_view(design))], np.int32))
     return float(checker(ids).asnumpy()[0])
 
+def accuracy(second_checker, designs, labels):
+    """Final test. Use a checker that the design loop never saw: the loop only
+    stops when it has fooled the first one, so the first one proves nothing."""
+    right = [(score(second_checker, d) > 0.5) == bool(y) for d, y in zip(designs, labels)]
+    return sum(right) / len(right)
+
 # ---------- 4. Design, check, rebuild ----------
-def design_loop(profile, designer, score, limit=0.6, max_rounds=5):
+def design_loop(profile, designer, check, score, limit=0.6, max_rebuilds=5):
+    """Return only decoys that pass the validator and get past the checker."""
     designs = designer.create(profile)
-    for _ in range(max_rounds):
-        spotted = [d for d in designs if score(d) > limit]
-        if not spotted:
+    for turn in range(max_rebuilds + 1):
+        hosts = [d.get("host", "").lower() for d in designs]
+        weak = [d for d, h in zip(designs, hosts)
+                if check(d) or hosts.count(h) > 1 or score(d) > limit]
+        if not weak or turn == max_rebuilds:
             break
-        designs = designer.rebuild(designs, spotted)
-    return designs
+        designs = designer.rebuild(designs, weak)
+    return [d for d in designs if d not in weak]  # weak ones are never installed
 
 # ---------- 5. Trap rule: fixed, no AI ----------
-TRIGGERS = {"login", "file_open"}
+TRIGGERS = {"login", "login_failed", "file_open"}
 
 def handle(event, decoys, protected):
     if event["target"] not in decoys:
@@ -98,14 +117,21 @@ def sample(host, name, about, share, comment, files, svc):
 
 if __name__ == "__main__":
     ms.set_seed(1)
-    good = sample("ACC-PC-07", "m.farouk", "Senior accountant", "Tax 2026", "Client tax files",
+    good = sample("ACC-PC-07", "n.saleh", "Senior accountant", "Tax 2026", "Client tax files",
                   ["vat_q3.txt", "backup.ps1"], "svc_backup")
     no_bait = ["nothing for the attacker to gain", "not on the attacker's path"]
     assert validate(good, set(), set()) == no_bait
-    good["bait"] = {"found_by": "shared folders", "gain": "password for svc_backup in backup.ps1"}
+    good["bait"] = {"found_by": "shared folders", "gain": "password for svc_backup",
+                    "file": "backup.ps1"}
     assert validate(good, {"ACC-PC-01"}, {"a.hassan"}) == []
     assert validate(good, {"ACC-PC-07"}, set()) == ["computer name already in use"]
-    assert validate(good, set(), {"m.farouk"}) == ["real person's name: m.farouk"]
+    assert validate(good, set(), {"n.saleh"}) == ["real account name: n.saleh"]
+    assert validate(good, set(), {"SVC_Backup"}) == ["real account name: svc_backup"]
+    for bad in ("", "ACC-PC-07-ACCOUNTS", "acc pc", "-ACC", "12345"):
+        assert "not a legal Windows computer name" in validate({**good, "host": bad}, set(), set())
+    assert validate({**good, "users": good["users"] * 2}, set(), set()) == ["duplicate names"]
+    assert validate({**good, "bait": {**good["bait"], "file": "other.txt"}}, set(), set()) == [
+        "bait file is not in any share"]
     assert validate({"host": "X"}, set(), set()) == [
         "missing: service_account", "missing: shares", "missing: users", "no files to open"] + no_bait
 
@@ -113,6 +139,7 @@ if __name__ == "__main__":
     ev = lambda t, s="PC-3", d="ACC-PC-07": {"type": t, "source": s, "target": d}
     assert handle(ev("scan"), decoys, protected) == "log"
     assert handle(ev("login"), decoys, protected) == "cut_off"
+    assert handle(ev("login_failed"), decoys, protected) == "cut_off"
     assert handle(ev("file_open"), decoys, protected) == "cut_off"
     assert handle(ev("login", "DC-01"), decoys, protected) == "alert"
     assert handle(ev("login", "BACKUP-01"), decoys, protected) == "alert"
@@ -127,13 +154,28 @@ if __name__ == "__main__":
     assert h[-1] < h[0]
     assert score(checker, template[0]) > score(checker, normal[0])
 
+    second = Checker()              # trained separately, never used by the loop
+    train(second, [attacker_view(d) for d in normal + template], [0] * 8 + [1] * 8)
+    assert 0 <= accuracy(second, [good, normal[0]], [1, 0]) <= 1
+
+    better = {**normal[1], "host": "ACC-PC-08", "service_account": "svc_scan",
+              "bait": {"found_by": "shared folders", "gain": "client list", "file": "list.xlsx"}}
+    template[0]["bait"] = {"found_by": "shared folders", "gain": "test", "file": "test.txt"}
+    check = lambda d: validate(d, {"ACC-PC-01"}, {"a.hassan"})
+    looks = lambda d: 0.9 if d["host"].startswith("DECOY") else 0.1
+
     class FakeDesigner:             # stands in for the language model on MaaS
-        rebuilds = 0
+        def __init__(self, stubborn=False): self.rebuilds, self.stubborn = 0, stubborn
         def create(self, profile): return [template[0], good]
-        def rebuild(self, designs, spotted):
+        def rebuild(self, designs, weak):
             self.rebuilds += 1
-            return [normal[1] if d in spotted else d for d in designs]
+            return designs if self.stubborn else [better if d in weak else d for d in designs]
     maker = FakeDesigner()
-    final = design_loop({"sector": "accounting"}, maker, lambda d: score(checker, d))
-    assert maker.rebuilds >= 1 and template[0] not in final
+    assert design_loop({}, maker, check, looks) == [better, good] and maker.rebuilds == 1
+    maker = FakeDesigner(stubborn=True)      # never improves: the bad decoy is dropped
+    assert design_loop({}, maker, check, looks) == [good] and maker.rebuilds == 5
+    twins = FakeDesigner(stubborn=True)
+    twins.create = lambda profile: [good, {**good, "service_account": "svc_x"}]
+    assert design_loop({}, twins, check, looks) == []        # same computer name twice
+    assert design_loop({}, FakeDesigner(), check, lambda d: score(checker, d)) is not None
     print("All tests passed. This shows the parts run together; it is not an accuracy result.")

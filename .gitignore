@@ -7,3 +7,5 @@ mirgate-env/
 .venv/
 *.whl
 kernel_meta/
+out/
+.security/
